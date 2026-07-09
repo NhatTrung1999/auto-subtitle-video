@@ -29,6 +29,7 @@ import {
   getPublicBackendUrl,
   getRetentionDays,
   getStorageDir,
+  getSubtitleSpeedMode,
   getSubtitleServiceUrl,
   getTempUploadDir,
 } from './video-config';
@@ -184,6 +185,7 @@ export class VideosService implements OnModuleInit, OnModuleDestroy {
   private readonly mergedDir = join(this.tempUploadDir, 'merged');
   private readonly publicBackendUrl = getPublicBackendUrl();
   private readonly subtitleServiceUrl = getSubtitleServiceUrl();
+  private readonly subtitleSpeedMode = getSubtitleSpeedMode();
   private readonly retentionDays = getRetentionDays();
   private readonly jobs = new VideoJobStore(join(this.dataDir, 'jobs.json'));
   private cleanupTimer?: NodeJS.Timeout;
@@ -374,18 +376,13 @@ export class VideosService implements OnModuleInit, OnModuleDestroy {
       videoId,
       status: 'processing_hls',
       progress: 20,
-      message: 'Đang tạo HLS .m3u8 và .ts...',
+      message: 'Đang tạo HLS và tách audio...',
     });
 
-    await this.createHlsOptimized(originalVideoPath, hlsFolder);
-
-    this.updateJob(jobId, {
-      status: 'processing_audio',
-      progress: 35,
-      message: 'Đang tách audio từ video...',
-    });
-
-    await this.extractAudio(originalVideoPath, audioPath);
+    await Promise.all([
+      this.createHlsOptimized(originalVideoPath, hlsFolder),
+      this.extractAudio(originalVideoPath, audioPath),
+    ]);
 
     this.updateJob(jobId, {
       status: 'processing_subtitle',
@@ -402,63 +399,23 @@ export class VideosService implements OnModuleInit, OnModuleDestroy {
 
     const sourceLanguage = originalSubtitleResult.subtitleLanguage || 'auto';
 
-    this.updateJob(jobId, {
-      progress: 60,
-      message: 'Đang tạo subtitle English...',
-    });
-
-    let englishSubtitleContent = '';
-
-    if (sourceLanguage.startsWith('en')) {
-      englishSubtitleContent = originalSubtitleResult.subtitleContent;
-    } else {
-      const englishSubtitleResult =
-        await this.callPythonSubtitleFromAudioService(
-          audioPath,
-          'audio.mp3',
-          'translate_en',
-        );
-
-      englishSubtitleContent = englishSubtitleResult.subtitleContent;
-    }
-
-    this.updateJob(jobId, {
-      progress: 75,
-      message: 'Đang tạo subtitle Tiếng Việt...',
-    });
-
-    let vietnameseSubtitleContent = '';
-
-    if (sourceLanguage.startsWith('vi')) {
-      vietnameseSubtitleContent = originalSubtitleResult.subtitleContent;
-    } else {
-      const vietnameseSubtitleResult = await this.callPythonTranslateVttService(
-        englishSubtitleContent,
-        'en',
-        'vi',
-      );
-
-      vietnameseSubtitleContent = vietnameseSubtitleResult.subtitleContent;
-    }
-
-    this.updateJob(jobId, {
-      progress: 90,
-      message: 'Đang tạo subtitle 中文...',
-    });
-
-    let chineseSubtitleContent = '';
-
-    if (sourceLanguage.startsWith('zh')) {
-      chineseSubtitleContent = originalSubtitleResult.subtitleContent;
-    } else {
-      const chineseSubtitleResult = await this.callPythonTranslateVttService(
-        englishSubtitleContent,
-        'en',
-        'zh-CN',
-      );
-
-      chineseSubtitleContent = chineseSubtitleResult.subtitleContent;
-    }
+    const {
+      englishSubtitleContent,
+      vietnameseSubtitleContent,
+      chineseSubtitleContent,
+    } =
+      this.subtitleSpeedMode === 'quality'
+        ? await this.createQualitySubtitleContents(
+            jobId,
+            audioPath,
+            sourceLanguage,
+            originalSubtitleResult,
+          )
+        : await this.createFastCpuSubtitleContents(
+            jobId,
+            sourceLanguage,
+            originalSubtitleResult,
+          );
 
     const vietnameseSubtitleFilename = 'vietnamese.vtt';
     const englishSubtitleFilename = 'english.vtt';
@@ -518,6 +475,105 @@ export class VideosService implements OnModuleInit, OnModuleDestroy {
       duration: originalSubtitleResult.duration,
       mode: 'multi',
     });
+  }
+
+  private async createFastCpuSubtitleContents(
+    jobId: string,
+    sourceLanguage: string,
+    originalSubtitleResult: SubtitleServiceResult,
+  ) {
+    this.updateJob(jobId, {
+      progress: 60,
+      message: 'Đang dịch subtitle song song bằng chế độ CPU nhanh...',
+    });
+
+    const originalContent = originalSubtitleResult.subtitleContent;
+    const tasks = await Promise.all([
+      this.translateOrReuseSubtitle(originalContent, sourceLanguage, 'en'),
+      this.translateOrReuseSubtitle(originalContent, sourceLanguage, 'vi'),
+      this.translateOrReuseSubtitle(originalContent, sourceLanguage, 'zh-CN'),
+    ]);
+
+    this.updateJob(jobId, {
+      progress: 90,
+      message: 'Đang lưu subtitle...',
+    });
+
+    return {
+      englishSubtitleContent: tasks[0],
+      vietnameseSubtitleContent: tasks[1],
+      chineseSubtitleContent: tasks[2],
+    };
+  }
+
+  private async createQualitySubtitleContents(
+    jobId: string,
+    audioPath: string,
+    sourceLanguage: string,
+    originalSubtitleResult: SubtitleServiceResult,
+  ) {
+    this.updateJob(jobId, {
+      progress: 60,
+      message: 'Đang tạo subtitle English...',
+    });
+
+    const englishSubtitleContent = sourceLanguage.startsWith('en')
+      ? originalSubtitleResult.subtitleContent
+      : (
+          await this.callPythonSubtitleFromAudioService(
+            audioPath,
+            'audio.mp3',
+            'translate_en',
+          )
+        ).subtitleContent;
+
+    this.updateJob(jobId, {
+      progress: 75,
+      message: 'Đang dịch subtitle Tiếng Việt và 中文...',
+    });
+
+    const [vietnameseSubtitleContent, chineseSubtitleContent] =
+      await Promise.all([
+        sourceLanguage.startsWith('vi')
+          ? Promise.resolve(originalSubtitleResult.subtitleContent)
+          : this.translateOrReuseSubtitle(englishSubtitleContent, 'en', 'vi'),
+        sourceLanguage.startsWith('zh')
+          ? Promise.resolve(originalSubtitleResult.subtitleContent)
+          : this.translateOrReuseSubtitle(englishSubtitleContent, 'en', 'zh-CN'),
+      ]);
+
+    return {
+      englishSubtitleContent,
+      vietnameseSubtitleContent,
+      chineseSubtitleContent,
+    };
+  }
+
+  private async translateOrReuseSubtitle(
+    vttContent: string,
+    sourceLanguage: string,
+    targetLanguage: string,
+  ) {
+    if (isSameLanguage(sourceLanguage, targetLanguage)) {
+      return vttContent;
+    }
+
+    try {
+      const result = await this.callPythonTranslateVttService(
+        vttContent,
+        sourceLanguage,
+        targetLanguage,
+      );
+
+      return result.subtitleContent;
+    } catch (error) {
+      console.error(
+        `Translate subtitle failed. source=${sourceLanguage}, target=${targetLanguage}`,
+        getAxiosErrorMessage(error),
+      );
+
+      return vttContent;
+    }
   }
 
   private updateJob(jobId: string, patch: Partial<VideoJob>) {
@@ -771,16 +827,22 @@ export class VideosService implements OnModuleInit, OnModuleDestroy {
 
     formData.append('mode', mode);
 
-    const response = await axios.post(
-      `${this.subtitleServiceUrl}/generate-subtitle-from-audio`,
-      formData,
-      {
-        headers: formData.getHeaders(),
-        maxBodyLength: Infinity,
-        maxContentLength: Infinity,
-        timeout: 0,
-      },
-    );
+    let response;
+
+    try {
+      response = await axios.post(
+        `${this.subtitleServiceUrl}/generate-subtitle-from-audio`,
+        formData,
+        {
+          headers: formData.getHeaders(),
+          maxBodyLength: Infinity,
+          maxContentLength: Infinity,
+          timeout: 0,
+        },
+      );
+    } catch (error) {
+      throw new Error(`Subtitle service failed: ${getAxiosErrorMessage(error)}`);
+    }
 
     return {
       subtitleContent: response.data.subtitleContent,
@@ -797,17 +859,23 @@ export class VideosService implements OnModuleInit, OnModuleDestroy {
     sourceLanguage: string,
     targetLanguage: string,
   ) {
-    const response = await axios.post(
-      `${this.subtitleServiceUrl}/translate-vtt`,
-      {
-        vttContent,
-        sourceLanguage,
-        targetLanguage,
-      },
-      {
-        timeout: 0,
-      },
-    );
+    let response;
+
+    try {
+      response = await axios.post(
+        `${this.subtitleServiceUrl}/translate-vtt`,
+        {
+          vttContent,
+          sourceLanguage,
+          targetLanguage,
+        },
+        {
+          timeout: 0,
+        },
+      );
+    } catch (error) {
+      throw new Error(`Translate service failed: ${getAxiosErrorMessage(error)}`);
+    }
 
     return {
       subtitleContent: response.data.subtitleContent,
@@ -970,6 +1038,35 @@ function isActiveStatus(status: JobStatus) {
     status === 'processing_audio' ||
     status === 'processing_subtitle'
   );
+}
+
+function isSameLanguage(sourceLanguage: string, targetLanguage: string) {
+  const source = sourceLanguage.toLowerCase();
+  const target = targetLanguage.toLowerCase();
+
+  if (target === 'zh-cn') {
+    return source.startsWith('zh');
+  }
+
+  return source.startsWith(target);
+}
+
+function getAxiosErrorMessage(error: unknown) {
+  if (axios.isAxiosError(error)) {
+    const responseData = error.response?.data;
+
+    if (typeof responseData === 'string') {
+      return responseData;
+    }
+
+    if (responseData) {
+      return JSON.stringify(responseData);
+    }
+
+    return error.message;
+  }
+
+  return error instanceof Error ? error.message : String(error);
 }
 
 function isPathInside(basePath: string, targetPath: string) {

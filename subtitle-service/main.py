@@ -11,6 +11,47 @@ import time
 import uuid
 from faster_whisper import WhisperModel
 
+
+def load_env_files():
+    shell_env_keys = set(os.environ.keys())
+    load_env_file(os.path.join(os.getcwd(), "..", ".env"), shell_env_keys)
+    load_env_file(os.path.join(os.getcwd(), ".env"), shell_env_keys)
+
+
+def load_env_file(file_path: str, shell_env_keys: set[str]):
+    if not os.path.exists(file_path):
+        return
+
+    with open(file_path, "r", encoding="utf-8") as env_file:
+        for line in env_file:
+            stripped_line = line.strip()
+
+            if not stripped_line or stripped_line.startswith("#"):
+                continue
+
+            if "=" not in stripped_line:
+                continue
+
+            key, value = stripped_line.split("=", 1)
+            key = key.strip()
+            value = parse_env_value(value.strip())
+
+            if key and key not in shell_env_keys:
+                os.environ[key] = value
+
+
+def parse_env_value(value: str):
+    if (
+        (value.startswith('"') and value.endswith('"'))
+        or (value.startswith("'") and value.endswith("'"))
+    ):
+        return value[1:-1]
+
+    return value
+
+
+load_env_files()
+
 app = FastAPI()
 
 app.add_middleware(
@@ -24,8 +65,12 @@ app.add_middleware(
 UPLOAD_DIR = "uploads"
 AUDIO_DIR = "audios"
 SUBTITLE_DIR = "subtitles"
-TRANSLATE_RETRIES = 2
-TRANSLATE_TIMEOUT_SECONDS = 15
+WHISPER_MODEL = os.getenv("WHISPER_MODEL", "base")
+WHISPER_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
+WHISPER_CPU_THREADS = int(os.getenv("WHISPER_CPU_THREADS", "4"))
+WHISPER_WORKERS = int(os.getenv("WHISPER_WORKERS", "1"))
+TRANSLATE_RETRIES = int(os.getenv("TRANSLATE_RETRIES", "2"))
+TRANSLATE_TIMEOUT_SECONDS = int(os.getenv("TRANSLATE_TIMEOUT_SECONDS", "15"))
 
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs(AUDIO_DIR, exist_ok=True)
@@ -34,11 +79,11 @@ os.makedirs(SUBTITLE_DIR, exist_ok=True)
 app.mount("/subtitles", StaticFiles(directory=SUBTITLE_DIR), name="subtitles")
 
 model = WhisperModel(
-    "small",
+    WHISPER_MODEL,
     device="cpu",
-    compute_type="int8",
-    cpu_threads=4,
-    num_workers=1,
+    compute_type=WHISPER_COMPUTE_TYPE,
+    cpu_threads=WHISPER_CPU_THREADS,
+    num_workers=WHISPER_WORKERS,
 )
 
 
@@ -214,29 +259,41 @@ class TranslateVttRequest(BaseModel):
 
 
 def get_google_translator(source_language: str, target_language: str):
-    target_candidates = [target_language]
-
-    if target_language in ["vi", "vietnamese"]:
-        target_candidates = ["vi", "vietnamese"]
-
-    if target_language in ["en", "english"]:
-        target_candidates = ["en", "english"]
-
-    if target_language in ["zh", "zh-CN", "zh-cn", "chinese"]:
-        target_candidates = ["zh-CN", "chinese (simplified)", "chinese"]
+    source_candidates = get_language_candidates(source_language, is_source=True)
+    target_candidates = get_language_candidates(target_language, is_source=False)
 
     last_error = None
 
-    for target in target_candidates:
-        try:
-            return GoogleTranslator(
-                source=source_language,
-                target=target,
-            )
-        except Exception as error:
-            last_error = error
+    for source in source_candidates:
+        for target in target_candidates:
+            try:
+                return GoogleTranslator(
+                    source=source,
+                    target=target,
+                )
+            except Exception as error:
+                last_error = error
 
     raise last_error
+
+
+def get_language_candidates(language: str, is_source: bool):
+    clean_language = (language or "auto").strip()
+    normalized_language = clean_language.lower()
+
+    if is_source and normalized_language in ["auto", "unknown"]:
+        return ["auto"]
+
+    if normalized_language in ["vi", "vietnamese"]:
+        return ["vi", "vietnamese"]
+
+    if normalized_language in ["en", "english"]:
+        return ["en", "english"]
+
+    if normalized_language in ["zh", "zh-cn", "zh_cn", "chinese"]:
+        return ["zh-CN", "chinese (simplified)", "chinese"]
+
+    return [clean_language]
 
 
 def translate_with_timeout(translator, clean_line: str):
@@ -326,15 +383,31 @@ def translate_vtt_text(
 
 @app.post("/translate-vtt")
 def translate_vtt(request: TranslateVttRequest):
-    translated_vtt = translate_vtt_text(
-        request.vttContent,
-        request.sourceLanguage,
-        request.targetLanguage,
-    )
+    translation_failed = False
+    error_message = None
+
+    try:
+        translated_vtt = translate_vtt_text(
+            request.vttContent,
+            request.sourceLanguage,
+            request.targetLanguage,
+        )
+    except Exception as error:
+        translation_failed = True
+        error_message = str(error)
+        translated_vtt = ensure_trailing_newline(request.vttContent)
+        print(
+            "Translate VTT fallback:",
+            request.sourceLanguage,
+            request.targetLanguage,
+            error,
+        )
 
     return {
         "message": "Translate VTT successfully",
         "sourceLanguage": request.sourceLanguage,
         "targetLanguage": request.targetLanguage,
         "subtitleContent": translated_vtt,
+        "translationFailed": translation_failed,
+        "error": error_message,
     }
