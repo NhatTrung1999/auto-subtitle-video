@@ -2,26 +2,48 @@ import {
   BadRequestException,
   Injectable,
   NotFoundException,
+  OnModuleDestroy,
+  OnModuleInit,
 } from '@nestjs/common';
 import axios from 'axios';
 import FormData from 'form-data';
 import { randomUUID } from 'crypto';
 import {
+  copyFileSync,
   createReadStream,
   createWriteStream,
-  mkdirSync,
-  writeFileSync,
   existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
   renameSync,
   rmSync,
-  copyFileSync,
-  unlinkSync,
   statSync,
+  unlinkSync,
+  writeFileSync,
 } from 'fs';
-import { extname, join } from 'path';
+import { dirname, extname, join, resolve } from 'path';
 import { spawn } from 'child_process';
+import {
+  getDataDir,
+  getPublicBackendUrl,
+  getRetentionDays,
+  getStorageDir,
+  getSubtitleServiceUrl,
+  getTempUploadDir,
+} from './video-config';
 
 const HLS_COPY_MAX_BYTES = 1024 * 1024 * 1024;
+const CLEANUP_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const SAFE_UPLOAD_ID_PATTERN = /^[a-zA-Z0-9_-]{1,120}$/;
+const VIDEO_EXTENSIONS = new Set([
+  '.mp4',
+  '.mov',
+  '.mkv',
+  '.webm',
+  '.avi',
+  '.m4v',
+]);
 
 type JobStatus =
   | 'pending'
@@ -43,6 +65,9 @@ type VideoJob = {
   status: JobStatus;
   progress: number;
   message: string;
+  createdAt: string;
+  updatedAt: string;
+  expiresAt: string;
   videoId?: string;
   hlsUrl?: string;
   subtitleUrl?: string;
@@ -59,31 +84,127 @@ type ProcessingFile = Express.Multer.File & {
   tempFolder?: string;
 };
 
-@Injectable()
-export class VideosService {
-  private readonly storageDir = join(process.cwd(), '..', 'storage');
+type SubtitleServiceResult = {
+  subtitleContent: string;
+  sourceLanguage: string;
+  subtitleLanguage: string;
+  languageProbability?: number;
+  duration?: number;
+  mode?: string;
+};
 
-  private readonly chunkDir = join(
-    process.cwd(),
-    '..',
-    'temp-uploads',
-    'chunks',
-  );
-
-  private readonly mergedDir = join(
-    process.cwd(),
-    '..',
-    'temp-uploads',
-    'merged',
-  );
-
-  private readonly pythonSubtitleFromAudioUrl =
-    'http://localhost:8000/generate-subtitle-from-audio';
-
-  private readonly pythonTranslateVttUrl =
-    'http://localhost:8000/translate-vtt';
-
+class VideoJobStore {
   private readonly jobs = new Map<string, VideoJob>();
+
+  constructor(private readonly filePath: string) {
+    this.load();
+  }
+
+  get(jobId: string) {
+    return this.jobs.get(jobId);
+  }
+
+  set(job: VideoJob) {
+    this.jobs.set(job.jobId, job);
+    this.save();
+  }
+
+  update(jobId: string, patch: Partial<VideoJob>, retentionDays: number) {
+    const job = this.jobs.get(jobId);
+
+    if (!job) {
+      return undefined;
+    }
+
+    Object.assign(job, patch);
+    this.touch(job, retentionDays);
+    this.save();
+
+    return job;
+  }
+
+  values() {
+    return Array.from(this.jobs.values());
+  }
+
+  delete(jobId: string) {
+    const deleted = this.jobs.delete(jobId);
+
+    if (deleted) {
+      this.save();
+    }
+  }
+
+  private touch(job: VideoJob, retentionDays: number) {
+    const now = new Date();
+
+    job.updatedAt = now.toISOString();
+    job.expiresAt = addDays(now, retentionDays).toISOString();
+  }
+
+  private load() {
+    if (!existsSync(this.filePath)) {
+      return;
+    }
+
+    try {
+      const content = readFileSync(this.filePath, 'utf8');
+      const jobs = JSON.parse(content) as VideoJob[];
+
+      if (!Array.isArray(jobs)) {
+        return;
+      }
+
+      for (const job of jobs) {
+        if (job?.jobId) {
+          this.jobs.set(job.jobId, job);
+        }
+      }
+    } catch (error) {
+      console.error('Load jobs file failed:', error);
+    }
+  }
+
+  private save() {
+    mkdirSync(dirname(this.filePath), { recursive: true });
+    writeFileSync(
+      this.filePath,
+      `${JSON.stringify(this.values(), null, 2)}\n`,
+      'utf8',
+    );
+  }
+}
+
+@Injectable()
+export class VideosService implements OnModuleInit, OnModuleDestroy {
+  private readonly storageDir = getStorageDir();
+  private readonly tempUploadDir = getTempUploadDir();
+  private readonly dataDir = getDataDir();
+  private readonly chunkDir = join(this.tempUploadDir, 'chunks');
+  private readonly mergedDir = join(this.tempUploadDir, 'merged');
+  private readonly publicBackendUrl = getPublicBackendUrl();
+  private readonly subtitleServiceUrl = getSubtitleServiceUrl();
+  private readonly retentionDays = getRetentionDays();
+  private readonly jobs = new VideoJobStore(join(this.dataDir, 'jobs.json'));
+  private cleanupTimer?: NodeJS.Timeout;
+
+  onModuleInit() {
+    mkdirSync(this.storageDir, { recursive: true });
+    mkdirSync(this.tempUploadDir, { recursive: true });
+    mkdirSync(this.dataDir, { recursive: true });
+
+    this.cleanupExpiredData();
+    this.cleanupTimer = setInterval(() => {
+      this.cleanupExpiredData();
+    }, CLEANUP_INTERVAL_MS);
+    this.cleanupTimer.unref?.();
+  }
+
+  onModuleDestroy() {
+    if (this.cleanupTimer) {
+      clearInterval(this.cleanupTimer);
+    }
+  }
 
   saveChunk(params: {
     chunk: Express.Multer.File;
@@ -91,32 +212,24 @@ export class VideosService {
     chunkIndex: string | number;
     totalChunks: string | number;
   }) {
-    const { chunk, uploadId } = params;
+    const { chunk } = params;
+    const uploadId = this.validateUploadId(params.uploadId);
+    const chunkIndex = this.parseChunkIndex(params.chunkIndex);
+    const totalChunks = this.parseTotalChunks(params.totalChunks);
 
-    const chunkIndex = Number(params.chunkIndex);
-    const totalChunks = Number(params.totalChunks);
-
-    if (!chunk) {
+    if (!chunk || !chunk.path || !existsSync(chunk.path)) {
       throw new BadRequestException('Chunk file is required');
     }
 
-    if (!uploadId) {
-      throw new BadRequestException('uploadId is required');
+    if (chunkIndex >= totalChunks) {
+      throw new BadRequestException('chunkIndex must be smaller than totalChunks');
     }
 
-    if (!Number.isInteger(chunkIndex) || chunkIndex < 0) {
-      throw new BadRequestException('Invalid chunkIndex');
-    }
-
-    if (!Number.isInteger(totalChunks) || totalChunks <= 0) {
-      throw new BadRequestException('Invalid totalChunks');
-    }
-
-    const uploadFolder = join(this.chunkDir, uploadId);
+    const uploadFolder = this.safeJoin(this.chunkDir, uploadId);
 
     mkdirSync(uploadFolder, { recursive: true });
 
-    const targetPath = join(uploadFolder, `chunk_${chunkIndex}`);
+    const targetPath = this.safeJoin(uploadFolder, `chunk_${chunkIndex}`);
 
     renameSync(chunk.path, targetPath);
 
@@ -134,41 +247,32 @@ export class VideosService {
     totalChunks: string | number;
     mimetype?: string;
   }) {
-    const { uploadId, filename } = params;
-    const totalChunks = Number(params.totalChunks);
+    const uploadId = this.validateUploadId(params.uploadId);
+    const totalChunks = this.parseTotalChunks(params.totalChunks);
+    const safeFilename = this.sanitizeVideoFilename(params.filename);
 
-    if (!uploadId) {
-      throw new BadRequestException('uploadId is required');
-    }
+    this.validateVideoMimeType(params.mimetype || 'video/mp4');
 
-    if (!filename) {
-      throw new BadRequestException('filename is required');
-    }
-
-    if (!Number.isInteger(totalChunks) || totalChunks <= 0) {
-      throw new BadRequestException('Invalid totalChunks');
-    }
-
-    const uploadFolder = join(this.chunkDir, uploadId);
+    const uploadFolder = this.safeJoin(this.chunkDir, uploadId);
 
     if (!existsSync(uploadFolder)) {
       throw new BadRequestException('Upload folder not found');
     }
 
     for (let i = 0; i < totalChunks; i++) {
-      const chunkPath = join(uploadFolder, `chunk_${i}`);
+      const chunkPath = this.safeJoin(uploadFolder, `chunk_${i}`);
 
       if (!existsSync(chunkPath)) {
         throw new BadRequestException(`Missing chunk ${i}`);
       }
     }
 
-    const mergedFolder = join(this.mergedDir, uploadId);
+    const mergedFolder = this.safeJoin(this.mergedDir, uploadId);
 
     mkdirSync(mergedFolder, { recursive: true });
 
-    const fileExt = extname(filename) || '.mp4';
-    const mergedPath = join(mergedFolder, `original${fileExt}`);
+    const fileExt = extname(safeFilename) || '.mp4';
+    const mergedPath = this.safeJoin(mergedFolder, `original${fileExt}`);
 
     await this.mergeChunks(uploadFolder, mergedPath, totalChunks);
 
@@ -179,7 +283,7 @@ export class VideosService {
 
     const fileForJob = {
       path: mergedPath,
-      originalname: filename,
+      originalname: safeFilename,
       mimetype: params.mimetype || 'video/mp4',
       tempFolder: mergedFolder,
     } as ProcessingFile;
@@ -187,19 +291,17 @@ export class VideosService {
     const job = this.createGenerateSubtitleJob(fileForJob, 'multi');
 
     return {
-      // message: 'Upload completed and job created',
       uploadId,
-      filename,
+      filename: safeFilename,
       ...job,
     };
   }
 
   createGenerateSubtitleJob(file: ProcessingFile, mode = 'multi') {
-    if (!file) {
-      throw new BadRequestException('Video file is required');
-    }
+    this.validateProcessingFile(file);
 
     const jobId = randomUUID();
+    const now = new Date();
 
     const job: VideoJob = {
       jobId,
@@ -207,28 +309,28 @@ export class VideosService {
       progress: 0,
       message: 'Đã nhận video. Đang chờ xử lý...',
       mode,
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+      expiresAt: addDays(now, this.retentionDays).toISOString(),
     };
 
-    this.jobs.set(jobId, job);
+    this.jobs.set(job);
 
     this.processVideoJob(jobId, file).catch((error) => {
       console.error(error);
 
-      const currentJob = this.jobs.get(jobId);
-
-      if (currentJob) {
-        currentJob.status = 'failed';
-        currentJob.progress = 100;
-        currentJob.message = 'Xử lý video thất bại.';
-        currentJob.error =
-          error instanceof Error ? error.message : 'Unknown error';
-      }
+      this.updateJob(jobId, {
+        status: 'failed',
+        progress: 100,
+        message: 'Xử lý video thất bại.',
+        error: error instanceof Error ? error.message : 'Unknown error',
+      });
     });
 
     return {
       message: 'Job created successfully',
       jobId,
-      statusUrl: `http://localhost:3000/videos/jobs/${jobId}`,
+      statusUrl: `${this.publicBackendUrl}/videos/jobs/${jobId}`,
     };
   }
 
@@ -248,46 +350,48 @@ export class VideosService {
     if (!job) return;
 
     const videoId = randomUUID();
-
-    const videoFolder = join(this.storageDir, 'videos', videoId);
-    const hlsFolder = join(videoFolder, 'hls');
-    const subtitleFolder = join(videoFolder, 'subtitles');
+    const videoFolder = this.safeJoin(this.storageDir, 'videos', videoId);
+    const hlsFolder = this.safeJoin(videoFolder, 'hls');
+    const subtitleFolder = this.safeJoin(videoFolder, 'subtitles');
 
     mkdirSync(videoFolder, { recursive: true });
     mkdirSync(hlsFolder, { recursive: true });
     mkdirSync(subtitleFolder, { recursive: true });
 
-    const fileExt = extname(file.originalname) || '.mp4';
-    const originalVideoPath = join(videoFolder, `original${fileExt}`);
-    const audioPath = join(videoFolder, 'audio.mp3');
+    const safeFilename = this.sanitizeVideoFilename(file.originalname);
+    const fileExt = extname(safeFilename) || '.mp4';
+    const originalVideoPath = this.safeJoin(videoFolder, `original${fileExt}`);
+    const audioPath = this.safeJoin(videoFolder, 'audio.mp3');
 
-    // Quan trọng cho video lớn:
-    // Move file thay vì copy file để tránh nhân đôi file 19GB.
+    // Quan trọng cho video lớn: move file thay vì copy để tránh nhân đôi dung lượng.
     this.moveFile(file.path, originalVideoPath);
 
     if (file.tempFolder && existsSync(file.tempFolder)) {
-      rmSync(file.tempFolder, {
-        recursive: true,
-        force: true,
-      });
+      this.removeInside(this.mergedDir, file.tempFolder);
     }
 
-    job.videoId = videoId;
-    job.status = 'processing_hls';
-    job.progress = 20;
-    job.message = 'Đang tạo HLS .m3u8 và .ts...';
+    this.updateJob(jobId, {
+      videoId,
+      status: 'processing_hls',
+      progress: 20,
+      message: 'Đang tạo HLS .m3u8 và .ts...',
+    });
 
     await this.createHlsOptimized(originalVideoPath, hlsFolder);
 
-    job.status = 'processing_audio';
-    job.progress = 35;
-    job.message = 'Đang tách audio từ video...';
+    this.updateJob(jobId, {
+      status: 'processing_audio',
+      progress: 35,
+      message: 'Đang tách audio từ video...',
+    });
 
     await this.extractAudio(originalVideoPath, audioPath);
 
-    job.status = 'processing_subtitle';
-    job.progress = 45;
-    job.message = 'Đang nhận diện subtitle gốc từ audio...';
+    this.updateJob(jobId, {
+      status: 'processing_subtitle',
+      progress: 45,
+      message: 'Đang nhận diện subtitle gốc từ audio...',
+    });
 
     const originalSubtitleResult =
       await this.callPythonSubtitleFromAudioService(
@@ -298,8 +402,10 @@ export class VideosService {
 
     const sourceLanguage = originalSubtitleResult.subtitleLanguage || 'auto';
 
-    job.progress = 60;
-    job.message = 'Đang tạo subtitle English...';
+    this.updateJob(jobId, {
+      progress: 60,
+      message: 'Đang tạo subtitle English...',
+    });
 
     let englishSubtitleContent = '';
 
@@ -316,8 +422,10 @@ export class VideosService {
       englishSubtitleContent = englishSubtitleResult.subtitleContent;
     }
 
-    job.progress = 75;
-    job.message = 'Đang tạo subtitle Tiếng Việt...';
+    this.updateJob(jobId, {
+      progress: 75,
+      message: 'Đang tạo subtitle Tiếng Việt...',
+    });
 
     let vietnameseSubtitleContent = '';
 
@@ -333,8 +441,10 @@ export class VideosService {
       vietnameseSubtitleContent = vietnameseSubtitleResult.subtitleContent;
     }
 
-    job.progress = 90;
-    job.message = 'Đang tạo subtitle 中文...';
+    this.updateJob(jobId, {
+      progress: 90,
+      message: 'Đang tạo subtitle 中文...',
+    });
 
     let chineseSubtitleContent = '';
 
@@ -355,57 +465,125 @@ export class VideosService {
     const chineseSubtitleFilename = 'chinese.vtt';
 
     writeFileSync(
-      join(subtitleFolder, vietnameseSubtitleFilename),
-      vietnameseSubtitleContent,
+      this.safeJoin(subtitleFolder, vietnameseSubtitleFilename),
+      ensureTrailingNewline(vietnameseSubtitleContent),
       'utf8',
     );
 
     writeFileSync(
-      join(subtitleFolder, englishSubtitleFilename),
-      englishSubtitleContent,
+      this.safeJoin(subtitleFolder, englishSubtitleFilename),
+      ensureTrailingNewline(englishSubtitleContent),
       'utf8',
     );
 
     writeFileSync(
-      join(subtitleFolder, chineseSubtitleFilename),
-      chineseSubtitleContent,
+      this.safeJoin(subtitleFolder, chineseSubtitleFilename),
+      ensureTrailingNewline(chineseSubtitleContent),
       'utf8',
     );
 
-    const hlsUrl = `http://localhost:3000/media/videos/${videoId}/hls/index.m3u8`;
+    const hlsUrl = `${this.publicBackendUrl}/media/videos/${videoId}/hls/index.m3u8`;
 
     const subtitles: SubtitleItem[] = [
       {
         key: 'vietnamese',
         label: 'Tiếng Việt',
         language: 'vi',
-        url: `http://localhost:3000/media/videos/${videoId}/subtitles/${vietnameseSubtitleFilename}`,
+        url: `${this.publicBackendUrl}/media/videos/${videoId}/subtitles/${vietnameseSubtitleFilename}`,
       },
       {
         key: 'english',
         label: 'English',
         language: 'en',
-        url: `http://localhost:3000/media/videos/${videoId}/subtitles/${englishSubtitleFilename}`,
+        url: `${this.publicBackendUrl}/media/videos/${videoId}/subtitles/${englishSubtitleFilename}`,
       },
       {
         key: 'chinese',
         label: '中文',
         language: 'zh',
-        url: `http://localhost:3000/media/videos/${videoId}/subtitles/${chineseSubtitleFilename}`,
+        url: `${this.publicBackendUrl}/media/videos/${videoId}/subtitles/${chineseSubtitleFilename}`,
       },
     ];
 
-    job.status = 'completed';
-    job.progress = 100;
-    job.message = 'Hoàn tất. Video đã sẵn sàng.';
-    job.hlsUrl = hlsUrl;
-    job.subtitleUrl = subtitles[0].url;
-    job.subtitles = subtitles;
-    job.sourceLanguage = originalSubtitleResult.sourceLanguage;
-    job.subtitleLanguage = subtitles[0].language;
-    job.languageProbability = originalSubtitleResult.languageProbability;
-    job.duration = originalSubtitleResult.duration;
-    job.mode = 'multi';
+    this.updateJob(jobId, {
+      status: 'completed',
+      progress: 100,
+      message: 'Hoàn tất. Video đã sẵn sàng.',
+      hlsUrl,
+      subtitleUrl: subtitles[0].url,
+      subtitles,
+      sourceLanguage: originalSubtitleResult.sourceLanguage,
+      subtitleLanguage: subtitles[0].language,
+      languageProbability: originalSubtitleResult.languageProbability,
+      duration: originalSubtitleResult.duration,
+      mode: 'multi',
+    });
+  }
+
+  private updateJob(jobId: string, patch: Partial<VideoJob>) {
+    return this.jobs.update(jobId, patch, this.retentionDays);
+  }
+
+  private validateProcessingFile(file: ProcessingFile) {
+    if (!file || !file.path || !existsSync(file.path)) {
+      throw new BadRequestException('Video file is required');
+    }
+
+    this.sanitizeVideoFilename(file.originalname);
+    this.validateVideoMimeType(file.mimetype || 'video/mp4');
+  }
+
+  private validateUploadId(uploadId: string) {
+    if (!uploadId || !SAFE_UPLOAD_ID_PATTERN.test(uploadId)) {
+      throw new BadRequestException('Invalid uploadId');
+    }
+
+    return uploadId;
+  }
+
+  private parseChunkIndex(value: string | number) {
+    const chunkIndex = Number(value);
+
+    if (!Number.isInteger(chunkIndex) || chunkIndex < 0) {
+      throw new BadRequestException('Invalid chunkIndex');
+    }
+
+    return chunkIndex;
+  }
+
+  private parseTotalChunks(value: string | number) {
+    const totalChunks = Number(value);
+
+    if (!Number.isInteger(totalChunks) || totalChunks <= 0) {
+      throw new BadRequestException('Invalid totalChunks');
+    }
+
+    return totalChunks;
+  }
+
+  private sanitizeVideoFilename(filename: string) {
+    if (!filename) {
+      throw new BadRequestException('filename is required');
+    }
+
+    const safeName = filename.split(/[\\/]/).pop() || '';
+    const fileExt = extname(safeName).toLowerCase();
+
+    if (!safeName || safeName === '.' || safeName === '..') {
+      throw new BadRequestException('Invalid filename');
+    }
+
+    if (!VIDEO_EXTENSIONS.has(fileExt)) {
+      throw new BadRequestException('Unsupported video extension');
+    }
+
+    return safeName;
+  }
+
+  private validateVideoMimeType(mimetype: string) {
+    if (!mimetype.startsWith('video/')) {
+      throw new BadRequestException('Unsupported video mimetype');
+    }
   }
 
   private moveFile(sourcePath: string, targetPath: string) {
@@ -438,17 +616,13 @@ export class VideosService {
   }
 
   private recreateFolder(folderPath: string) {
-    rmSync(folderPath, {
-      recursive: true,
-      force: true,
-    });
-
+    this.removeInside(this.storageDir, folderPath);
     mkdirSync(folderPath, { recursive: true });
   }
 
   private async createHlsByCopy(inputPath: string, hlsFolder: string) {
-    const outputM3u8 = join(hlsFolder, 'index.m3u8');
-    const segmentPattern = join(hlsFolder, 'segment_%03d.ts');
+    const outputM3u8 = this.safeJoin(hlsFolder, 'index.m3u8');
+    const segmentPattern = this.safeJoin(hlsFolder, 'segment_%03d.ts');
 
     await this.runFfmpeg([
       '-y',
@@ -482,8 +656,8 @@ export class VideosService {
   }
 
   private async createHlsByReencode(inputPath: string, hlsFolder: string) {
-    const outputM3u8 = join(hlsFolder, 'index.m3u8');
-    const segmentPattern = join(hlsFolder, 'segment_%03d.ts');
+    const outputM3u8 = this.safeJoin(hlsFolder, 'index.m3u8');
+    const segmentPattern = this.safeJoin(hlsFolder, 'segment_%03d.ts');
 
     await this.runFfmpeg([
       '-y',
@@ -550,7 +724,7 @@ export class VideosService {
   }
 
   private runFfmpeg(args: string[]) {
-    return new Promise<void>((resolve, reject) => {
+    return new Promise<void>((resolvePromise, reject) => {
       const ffmpeg = spawn('ffmpeg', args, {
         windowsHide: true,
       });
@@ -570,7 +744,7 @@ export class VideosService {
 
       ffmpeg.on('close', (code) => {
         if (code === 0) {
-          resolve();
+          resolvePromise();
           return;
         }
 
@@ -587,7 +761,7 @@ export class VideosService {
     audioPath: string,
     originalName: string,
     mode: string,
-  ) {
+  ): Promise<SubtitleServiceResult> {
     const formData = new FormData();
 
     formData.append('audio', createReadStream(audioPath), {
@@ -598,7 +772,7 @@ export class VideosService {
     formData.append('mode', mode);
 
     const response = await axios.post(
-      this.pythonSubtitleFromAudioUrl,
+      `${this.subtitleServiceUrl}/generate-subtitle-from-audio`,
       formData,
       {
         headers: formData.getHeaders(),
@@ -624,7 +798,7 @@ export class VideosService {
     targetLanguage: string,
   ) {
     const response = await axios.post(
-      this.pythonTranslateVttUrl,
+      `${this.subtitleServiceUrl}/translate-vtt`,
       {
         vttContent,
         sourceLanguage,
@@ -650,13 +824,13 @@ export class VideosService {
     const outputStream = createWriteStream(outputPath);
 
     for (let i = 0; i < totalChunks; i++) {
-      const chunkPath = join(uploadFolder, `chunk_${i}`);
+      const chunkPath = this.safeJoin(uploadFolder, `chunk_${i}`);
 
-      await new Promise<void>((resolve, reject) => {
+      await new Promise<void>((resolvePromise, reject) => {
         const inputStream = createReadStream(chunkPath);
 
         inputStream.on('error', reject);
-        inputStream.on('end', resolve);
+        inputStream.on('end', resolvePromise);
 
         inputStream.pipe(outputStream, {
           end: false,
@@ -664,10 +838,147 @@ export class VideosService {
       });
     }
 
-    await new Promise<void>((resolve, reject) => {
-      outputStream.on('finish', resolve);
+    await new Promise<void>((resolvePromise, reject) => {
+      outputStream.on('finish', resolvePromise);
       outputStream.on('error', reject);
       outputStream.end();
     });
   }
+
+  private cleanupExpiredData() {
+    try {
+      const now = Date.now();
+      const cutoff = now - this.retentionDays * 24 * 60 * 60 * 1000;
+      const activeVideoIds = new Set(
+        this.jobs
+          .values()
+          .filter((job) => isActiveStatus(job.status) && job.videoId)
+          .map((job) => job.videoId as string),
+      );
+      const knownJobs = this.jobs.values();
+      const knownVideoIds = new Set(
+        knownJobs.filter((job) => job.videoId).map((job) => job.videoId as string),
+      );
+      const expiredJobs = knownJobs.filter(
+        (job) =>
+          !isActiveStatus(job.status) && Date.parse(job.expiresAt) <= now,
+      );
+
+      mkdirSync(join(this.tempUploadDir, 'chunk-parts'), { recursive: true });
+      mkdirSync(this.chunkDir, { recursive: true });
+      mkdirSync(this.mergedDir, { recursive: true });
+
+      this.removeOldChildren(join(this.tempUploadDir, 'chunk-parts'), cutoff);
+      this.removeOldChildren(this.chunkDir, cutoff);
+      this.removeOldChildren(this.mergedDir, cutoff);
+
+      for (const job of expiredJobs) {
+        if (job.videoId && !activeVideoIds.has(job.videoId)) {
+          this.removeVideoFolder(job.videoId);
+        }
+
+        this.jobs.delete(job.jobId);
+      }
+
+      const videosDir = this.safeJoin(this.storageDir, 'videos');
+
+      if (existsSync(videosDir)) {
+        for (const entry of readdirSync(videosDir, { withFileTypes: true })) {
+          if (!entry.isDirectory()) continue;
+          if (activeVideoIds.has(entry.name)) continue;
+          if (knownVideoIds.has(entry.name)) continue;
+
+          const folderPath = this.safeJoin(videosDir, entry.name);
+          const stats = statSync(folderPath);
+
+          if (stats.mtimeMs <= cutoff) {
+            this.removeInside(videosDir, folderPath);
+          }
+        }
+      }
+    } catch (error) {
+      console.error('Cleanup expired data failed:', error);
+    }
+  }
+
+  private removeOldChildren(folderPath: string, cutoff: number) {
+    if (!existsSync(folderPath)) {
+      return;
+    }
+
+    for (const entry of readdirSync(folderPath, { withFileTypes: true })) {
+      const childPath = this.safeJoin(folderPath, entry.name);
+      const stats = statSync(childPath);
+
+      if (stats.mtimeMs <= cutoff) {
+        this.removeInside(folderPath, childPath);
+      }
+    }
+  }
+
+  private removeVideoFolder(videoId: string) {
+    const videosDir = this.safeJoin(this.storageDir, 'videos');
+    const videoFolder = this.safeJoin(videosDir, videoId);
+
+    if (existsSync(videoFolder)) {
+      this.removeInside(videosDir, videoFolder);
+    }
+  }
+
+  private removeInside(basePath: string, targetPath: string) {
+    const resolvedBase = resolve(basePath);
+    const resolvedTarget = resolve(targetPath);
+
+    if (!isPathInside(resolvedBase, resolvedTarget)) {
+      throw new Error(`Refusing to remove path outside base: ${resolvedTarget}`);
+    }
+
+    rmSync(resolvedTarget, {
+      recursive: true,
+      force: true,
+    });
+  }
+
+  private safeJoin(basePath: string, ...parts: string[]) {
+    const resolvedBase = resolve(basePath);
+    const targetPath = resolve(resolvedBase, ...parts);
+
+    if (!isPathInside(resolvedBase, targetPath)) {
+      throw new BadRequestException('Invalid path');
+    }
+
+    return targetPath;
+  }
+}
+
+function addDays(date: Date, days: number) {
+  const result = new Date(date);
+
+  result.setDate(result.getDate() + days);
+
+  return result;
+}
+
+function ensureTrailingNewline(value: string) {
+  return value.endsWith('\n') ? value : `${value}\n`;
+}
+
+function isActiveStatus(status: JobStatus) {
+  return (
+    status === 'pending' ||
+    status === 'processing_hls' ||
+    status === 'processing_audio' ||
+    status === 'processing_subtitle'
+  );
+}
+
+function isPathInside(basePath: string, targetPath: string) {
+  const normalizedBase = resolve(basePath);
+  const normalizedTarget = resolve(targetPath);
+
+  return (
+    normalizedTarget === normalizedBase ||
+    normalizedTarget.startsWith(`${normalizedBase}\\`) ||
+    normalizedTarget.startsWith(`${normalizedBase}/`)
+  );
 }

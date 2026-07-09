@@ -1,0 +1,23 @@
+# Runtime media and generated data
+storage/
+temp-uploads/
+data/
+subtitle-service/audios/
+subtitle-service/subtitles/
+subtitle-service/uploads/
+
+# Python
+venv/
+subtitle-service/venv/
+__pycache__/
+*.pyc
+
+# Node
+node_modules/
+dist/
+
+# Logs and local environment
+*.log
+.env
+.env.*
+!.env.example

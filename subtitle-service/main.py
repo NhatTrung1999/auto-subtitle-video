@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from fastapi import FastAPI, UploadFile, File, Form
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
@@ -5,8 +6,9 @@ from pydantic import BaseModel
 from deep_translator import GoogleTranslator
 import os
 import shutil
-import uuid
 import subprocess
+import time
+import uuid
 from faster_whisper import WhisperModel
 
 app = FastAPI()
@@ -22,6 +24,8 @@ app.add_middleware(
 UPLOAD_DIR = "uploads"
 AUDIO_DIR = "audios"
 SUBTITLE_DIR = "subtitles"
+TRANSLATE_RETRIES = 2
+TRANSLATE_TIMEOUT_SECONDS = 15
 
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs(AUDIO_DIR, exist_ok=True)
@@ -30,7 +34,7 @@ os.makedirs(SUBTITLE_DIR, exist_ok=True)
 app.mount("/subtitles", StaticFiles(directory=SUBTITLE_DIR), name="subtitles")
 
 model = WhisperModel(
-    "base",
+    "small",
     device="cpu",
     compute_type="int8",
     cpu_threads=4,
@@ -66,6 +70,10 @@ def seconds_to_vtt_time(seconds: float):
     return f"{hours:02}:{minutes:02}:{secs:06.3f}"
 
 
+def ensure_trailing_newline(value: str):
+    return value if value.endswith("\n") else f"{value}\n"
+
+
 def generate_vtt(segments):
     vtt = "WEBVTT\n\n"
 
@@ -81,7 +89,7 @@ def generate_vtt(segments):
         vtt += f"{start} --> {end}\n"
         vtt += f"{text}\n\n"
 
-    return vtt
+    return ensure_trailing_newline(vtt)
 
 
 @app.post("/generate-subtitle")
@@ -231,6 +239,45 @@ def get_google_translator(source_language: str, target_language: str):
     raise last_error
 
 
+def translate_with_timeout(translator, clean_line: str):
+    executor = ThreadPoolExecutor(max_workers=1)
+    future = executor.submit(translator.translate, clean_line)
+
+    try:
+        return future.result(timeout=TRANSLATE_TIMEOUT_SECONDS)
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
+def translate_line_with_retry(
+    translator,
+    clean_line: str,
+    target_language: str,
+):
+    last_error = None
+
+    for attempt in range(1, TRANSLATE_RETRIES + 1):
+        try:
+            return translate_with_timeout(translator, clean_line)
+        except TimeoutError as error:
+            last_error = error
+            print(
+                f"Translate line timed out for target={target_language}, "
+                f"attempt={attempt}: {clean_line}"
+            )
+        except Exception as error:
+            last_error = error
+            print(
+                f"Translate line failed for target={target_language}, "
+                f"attempt={attempt}: {clean_line} {error}"
+            )
+
+        if attempt < TRANSLATE_RETRIES:
+            time.sleep(0.5 * attempt)
+
+    raise last_error
+
+
 def translate_vtt_text(
     vtt_content: str,
     source_language: str,
@@ -261,13 +308,20 @@ def translate_vtt_text(
             continue
 
         try:
-            translated_text = translator.translate(clean_line)
+            translated_text = translate_line_with_retry(
+                translator,
+                clean_line,
+                target_language,
+            )
             translated_lines.append(translated_text)
         except Exception as error:
-            print("Translate line failed:", clean_line, error)
+            print(
+                f"Translate line fallback for target={target_language}: "
+                f"{clean_line} {error}"
+            )
             translated_lines.append(line)
 
-    return "\n".join(translated_lines)
+    return ensure_trailing_newline("\n".join(translated_lines))
 
 
 @app.post("/translate-vtt")

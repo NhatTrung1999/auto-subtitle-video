@@ -13,8 +13,9 @@ import { mkdirSync } from 'fs';
 import { extname, join } from 'path';
 import { randomUUID } from 'crypto';
 import { VideosService } from './videos.service';
+import { getTempUploadDir } from './video-config';
 
-const tempUploadDir = join(process.cwd(), '..', 'temp-uploads');
+const tempUploadDir = getTempUploadDir();
 const chunkPartDir = join(tempUploadDir, 'chunk-parts');
 
 mkdirSync(tempUploadDir, { recursive: true });
@@ -36,7 +37,7 @@ export class VideosController {
       }),
 
       // Không set limits.fileSize để bỏ giới hạn upload trong code.
-      // Giới hạn thực tế sẽ phụ thuộc ổ đĩa / server / proxy.
+      // Giới hạn thực tế sẽ phụ thuộc ổ đĩa, server, hoặc proxy.
     }),
   )
   uploadChunk(

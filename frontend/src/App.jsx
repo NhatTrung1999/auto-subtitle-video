@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import Hls from 'hls.js';
+import { apiUrl } from './api';
 import './App.css';
 
 const CHUNK_SIZE = 100 * 1024 * 1024;
@@ -80,11 +81,22 @@ function parseVtt(vttText) {
 }
 
 function createUploadId() {
-  if (crypto.randomUUID) {
-    return crypto.randomUUID();
+  if (globalThis.crypto?.randomUUID) {
+    return globalThis.crypto.randomUUID();
   }
 
   return `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
+async function readErrorResponse(response) {
+  const text = await response.text();
+
+  try {
+    const json = JSON.parse(text);
+    return json.message || text;
+  } catch {
+    return text;
+  }
 }
 
 async function uploadVideoByChunks(file, onProgress) {
@@ -104,14 +116,14 @@ async function uploadVideoByChunks(file, onProgress) {
     formData.append('filename', file.name);
     formData.append('chunk', chunk, file.name);
 
-    const response = await fetch('http://localhost:3000/videos/chunk-upload', {
+    const response = await fetch(apiUrl('/videos/chunk-upload'), {
       method: 'POST',
       body: formData,
     });
 
     if (!response.ok) {
-      const text = await response.text();
-      throw new Error(`Upload chunk ${chunkIndex} failed: ${text}`);
+      const message = await readErrorResponse(response);
+      throw new Error(`Upload chunk ${chunkIndex} failed: ${message}`);
     }
 
     const percent = Math.round(((chunkIndex + 1) / totalChunks) * 100);
@@ -123,25 +135,22 @@ async function uploadVideoByChunks(file, onProgress) {
     });
   }
 
-  const completeResponse = await fetch(
-    'http://localhost:3000/videos/complete-upload',
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        uploadId,
-        filename: file.name,
-        totalChunks,
-        mimetype: file.type || 'video/mp4',
-      }),
+  const completeResponse = await fetch(apiUrl('/videos/complete-upload'), {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
     },
-  );
+    body: JSON.stringify({
+      uploadId,
+      filename: file.name,
+      totalChunks,
+      mimetype: file.type || 'video/mp4',
+    }),
+  });
 
   if (!completeResponse.ok) {
-    const text = await completeResponse.text();
-    throw new Error(`Complete upload failed: ${text}`);
+    const message = await readErrorResponse(completeResponse);
+    throw new Error(`Complete upload failed: ${message}`);
   }
 
   return completeResponse.json();
@@ -151,9 +160,12 @@ function waitForJobCompleted(jobId, onUpdate) {
   return new Promise((resolve, reject) => {
     const intervalId = setInterval(async () => {
       try {
-        const response = await fetch(
-          `http://localhost:3000/videos/jobs/${jobId}`,
-        );
+        const response = await fetch(apiUrl(`/videos/jobs/${jobId}`));
+
+        if (!response.ok) {
+          const message = await readErrorResponse(response);
+          throw new Error(`Load job status failed: ${message}`);
+        }
 
         const job = await response.json();
 
@@ -291,6 +303,11 @@ function App() {
     async function loadSubtitle() {
       try {
         const response = await fetch(subtitleUrl);
+
+        if (!response.ok) {
+          throw new Error(`Load subtitle failed: ${response.status}`);
+        }
+
         const vttText = await response.text();
         const cues = parseVtt(vttText);
 
